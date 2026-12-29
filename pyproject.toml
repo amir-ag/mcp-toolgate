@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-toolgate"
+version = "0.1.0"
+description = "A small local gateway that gives MCP clients access to explicitly allowed tools only."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "anyio>=4.10",
+    "cryptography>=44",
+    "httpx2>=2.10",
+    "jsonschema>=4.23",
+    "keyring>=25.6",
+    # The gateway relies on transport and OAuth details, so an upgrade needs a full test run.
+    "mcp==2.4.1",
+    "pydantic>=2.12",
+    "referencing>=0.35",
+    "starlette>=0.48",
+    "uvicorn>=0.34",
+]
+
+[project.scripts]
+mcp-toolgate = "mcp_toolgate.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.4", "pytest-asyncio>=1.1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_toolgate"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "examples", "README.md", "SECURITY.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers"
+markers = ["loopback: needs permission to listen on ephemeral 127.0.0.1 ports"]
