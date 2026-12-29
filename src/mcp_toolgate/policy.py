@@ -37,10 +37,11 @@ class Policy:
     allow: frozenset[str]
     never: frozenset[str] = frozenset()
     constraints: Mapping[str, Draft202012Validator] = field(default_factory=dict)
+    never_prefixes: tuple[str, ...] = ()
 
     def decide(self, tool: str, arguments: Mapping[str, Any] | None = None) -> Decision:
         """Decide about a call, or about listing the tool if `arguments` is `None`."""
-        if tool in self.never:
+        if tool in self.never or tool.lower().startswith(tuple(prefix.lower() for prefix in self.never_prefixes)):
             return Decision(False, "blocked_never")
         if tool not in self.allow:
             return Decision(False, "blocked_not_allowed")

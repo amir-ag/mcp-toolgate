@@ -9,7 +9,7 @@ import socket
 import time
 from collections import Counter
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx2
@@ -57,6 +57,9 @@ class Upstream:
         # What happens to the next tools/call: "401", "scope", "redirect", "drop" or "input".
         self.fault: str | None = None
         self._ask_for_input = False
+        self.offline = False  # Answer everything on the MCP endpoint with 503.
+        self.hang_on: str | None = None  # A JSON-RPC method that gets no answer until the service stops.
+        self._stopping = asyncio.Event()
         self.preregistered: str | None = None
         self._clients: dict[str, list[str]] = {}
         self._codes: dict[str, dict[str, str]] = {}
@@ -89,7 +92,10 @@ class Upstream:
             app = Starlette(routes=routes, lifespan=lifespan)
             config = uvicorn.Config(app, log_config=None, access_log=False, ws="none")
             async with running(uvicorn.Server(config), listener):
-                yield
+                try:
+                    yield
+                finally:
+                    self._stopping.set()
 
     def revoke_access_tokens(self) -> None:
         self._access.clear()
@@ -115,6 +121,8 @@ class Upstream:
         async def guarded(scope, receive, send):
             request = Request(scope, receive)
             token = request.headers.get("authorization", "").removeprefix("Bearer ")
+            if self.offline:
+                return await Response(status_code=503)(scope, receive, send)
             unauthorized = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
             if time.time() >= self._access.get(token, 0):
                 return await unauthorized(scope, receive, send)
@@ -122,6 +130,9 @@ class Upstream:
             method = json.loads(body).get("method", "") if body else request.method
             self.posts[method] += 1
             self.headers.append(dict(request.headers))
+            if method == self.hang_on:
+                await self._stopping.wait()
+                return await unauthorized(scope, receive, send)
             if method == "tools/call" and (fault := self.fault):
                 self.fault = None
                 if fault == "401":
@@ -215,6 +226,30 @@ class Upstream:
         secret = secrets.token_urlsafe(32)
         self.secrets.add(secret)
         return secret
+
+
+@asynccontextmanager
+async def listener_that(answer: bytes | None) -> AsyncGenerator[tuple[int, list[bytes]]]:
+    """Run an unrelated listener. It answers every request with these bytes, or never. Yield its port and requests."""
+    seen: list[bytes] = []
+    stopping = asyncio.Event()
+
+    async def handle(reader, writer) -> None:
+        seen.append(await reader.readuntil(b"\r\n\r\n"))
+        if answer is None:
+            await stopping.wait()
+        else:
+            writer.write(answer)
+            with suppress(ConnectionError):  # The other side can stop reading a long answer.
+                await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield server.sockets[0].getsockname()[1], seen
+    finally:
+        stopping.set()
+        server.close()
 
 
 class Browser:

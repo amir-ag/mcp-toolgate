@@ -1,5 +1,6 @@
 """The gateway: one loopback HTTP server that checks key, scope and policy before anything reaches a service."""
 
+import json
 import re
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
@@ -7,6 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import anyio.to_thread
 import httpx2
 import uvicorn
@@ -37,6 +39,9 @@ _CLIENT_KEY = "mcp_toolgate.client"
 _ERROR_KEY = "toolgate"
 _CONNECT_SECONDS = 30
 _RESPONSE_SECONDS = 300
+_MAX_REFUSAL_BYTES = 4096
+_JSON_TYPE = re.compile(r'application/json[ \t]*(;[ \t]*charset=("?)utf-8\2[ \t]*)?', re.IGNORECASE)
+_BEARER = re.compile(r"bearer ([\x21-\x7e]+)", re.IGNORECASE)
 # A service that answers a call with one of these did not run the tool.
 _NOT_RUN = {types.METHOD_NOT_FOUND, types.INVALID_PARAMS, types.HEADER_MISMATCH, types.UNSUPPORTED_PROTOCOL_VERSION}
 
@@ -123,6 +128,8 @@ class Relay:
                     return ToolgateError("upstream_rejected")
         if sent:
             return ToolgateError("outcome_unknown")
+        if not self.to_gateway and any(isinstance(cause, _RedirectRefused) for cause in found):
+            return ToolgateError("upstream_rejected")  # It answered, but not with MCP.
         return ToolgateError("gateway_unavailable" if self.to_gateway else "upstream_unavailable")
 
 
@@ -210,11 +217,14 @@ class ServiceProxy:
             raise
         finally:
             client = request.scope[_CLIENT_KEY]
-            self._audit.record(operation, outcome[-1], client=client, service=self._name, tool=tool)
+            await self._audit.write(operation, outcome[-1], client=client, service=self._name, tool=tool)
 
 
 class _KeyGuard:
-    """Checks the local key and the client's services before any other code sees the request."""
+    """Checks the local key, the client's services and repeated headers before any other code sees the request.
+
+    The SDK then compares Host and Origin with the exact values. It would accept some repeated or blank headers.
+    """
 
     def __init__(self, app: ASGIApp, clients: Clients, audit: Audit) -> None:
         self._app = app
@@ -224,29 +234,45 @@ class _KeyGuard:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             return await self._app(scope, receive, send)
+        headers = Headers(scope=scope)
         try:
-            client, services = await self._authenticate(Headers(scope=scope).getlist("authorization"))
+            client, services = await self._authenticate(headers.getlist("authorization"))
             path = re.fullmatch(rf"/services/({ID_PATTERN})/mcp", scope["path"])
             if path is None or path[1] not in services:
-                self._audit.record("authenticate", "scope_denied", client=client)
+                await self._audit.write("authenticate", "scope_denied", client=client)
                 raise ToolgateError("scope_denied")
         except ToolgateError as exc:
             return await _refusal(exc)(scope, receive, send)
+        if status := _header_problem(headers, scope["method"]):
+            await self._audit.write("authenticate", "request_rejected", client=client)
+            return await _refusal(ToolgateError("request_rejected"), status)(scope, receive, send)
         await self._app({**scope, _CLIENT_KEY: client}, receive, send)
 
     async def _authenticate(self, headers: list[str]) -> tuple[str, frozenset[str]]:
-        scheme, _, key = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+        credential = _BEARER.fullmatch(headers[0]) if len(headers) == 1 else None
         found = None
-        if scheme.lower() == "bearer":
-            found = await anyio.to_thread.run_sync(self._clients.authenticate, key)
+        if credential:
+            found = await anyio.to_thread.run_sync(self._clients.authenticate, credential[1])
         if found is None:
-            self._audit.record("authenticate", "client_rejected")
+            await self._audit.write("authenticate", "client_rejected")
             raise ToolgateError("client_rejected")
         return found
 
 
-def _refusal(error: ToolgateError) -> JSONResponse:
-    status = {"client_rejected": 401, "scope_denied": 403}.get(error.code, 503)
+def _header_problem(headers: Headers, method: str) -> int | None:
+    """Return the status for a request whose headers are repeated, blank or not exact."""
+    origins, media_types = headers.getlist("origin"), headers.getlist("content-type")
+    if len(headers.getlist("host")) != 1:
+        return 421
+    if len(origins) > 1 or origins and not origins[0].strip():
+        return 403
+    if method == "POST" and not (len(media_types) == 1 and _JSON_TYPE.fullmatch(media_types[0])):
+        return 415
+    return None
+
+
+def _refusal(error: ToolgateError, status: int | None = None) -> JSONResponse:
+    status = status or {"client_rejected": 401, "scope_denied": 403}.get(error.code, 503)
     detail = {"code": types.INVALID_REQUEST, "message": error.message, "data": {_ERROR_KEY: error.code}}
     headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
     return JSONResponse({"jsonrpc": "2.0", "id": None, "error": detail}, status, headers)
@@ -303,3 +329,27 @@ def create_server(app: Starlette) -> uvicorn.Server:
             ws="none",
         )
     )
+
+
+async def is_gateway(port: int, *, seconds: float = 2) -> bool:
+    """Whether a gateway answers on this port. Its refusal of a request without a key identifies it.
+
+    Any process can listen there and imitate this answer, so it proves nothing more, and no key is ever sent.
+    """
+    with anyio.move_on_after(seconds):
+        try:
+            async with (
+                httpx2.AsyncClient(trust_env=False, follow_redirects=False, timeout=seconds) as http,
+                http.stream("GET", f"http://{HOST}:{port}/") as response,
+            ):
+                if response.status_code != 401 or response.headers.get_list("www-authenticate") != ["Bearer"]:
+                    return False
+                body = b""
+                async for chunk in response.aiter_raw():
+                    body += chunk
+                    if len(body) > _MAX_REFUSAL_BYTES:
+                        return False
+                return json.loads(body)["error"]["data"] == {_ERROR_KEY: "client_rejected"}
+        except Exception:  # Whatever answers like this is something else.
+            return False
+    return False

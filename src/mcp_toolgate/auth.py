@@ -1,5 +1,6 @@
 """One shared OAuth login per service. The SDK does discovery, registration, PKCE, state, exchange and refresh."""
 
+import os
 import threading
 import webbrowser
 from collections.abc import Awaitable, Callable
@@ -15,16 +16,19 @@ from mcp.client.oauth import (
     PreRegistrationRequiredError,
     RegisteredClient,
     ServerSettings,
+    Tokens,
     authorize_in_browser,
     issuer_hash,
 )
 
+from mcp_toolgate import permissions, process
 from mcp_toolgate.config import Service
 from mcp_toolgate.errors import ToolgateError, causes
-from mcp_toolgate.store import OAuthRecords, TokenStore
+from mcp_toolgate.store import OAuthRecords, ReadOnlyRecords, TokenStore
 
 _OWNER = "owner"  # All local clients of a service share this login.
 _BROWSER_START_SECONDS = 5
+_PRE_LOGIN_SECONDS = 10
 
 OpenUrl = Callable[[str], Awaitable[object]]
 
@@ -45,6 +49,21 @@ async def open_browser(url: str) -> None:
             await anyio.sleep(0.05)
     if opened == [False]:
         raise ToolgateError("browser_unavailable")
+
+
+def run_pre_login(path: str, service: str) -> None:
+    """Run the person's own command once before a login, with the service ID as its only argument."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            safe = permissions.only_owner_can_write(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        safe = False
+    environment = {"PATH": process.SYSTEM_PATH, "LC_ALL": "C"}
+    if not safe or process.exit_code([path, service], environment, _PRE_LOGIN_SECONDS) != 0:
+        raise ToolgateError("pre_login_failed")
 
 
 def _redirect_uri(service: Service, path: str = "{issuer_hash}") -> str:
@@ -77,10 +96,11 @@ def binding(name: str, service: Service) -> list[Any]:
 class ServiceAuth:
     """Provides access tokens without ever asking a person. Only `login` can open a browser."""
 
-    def __init__(self, name: str, service: Service, store: TokenStore) -> None:
+    def __init__(self, name: str, service: Service, store: TokenStore, *, read_only: bool = False) -> None:
+        records = ReadOnlyRecords if read_only else OAuthRecords
         app = OAuthApp(
             "MCP Toolgate",
-            store=OAuthRecords(store, binding(name, service)),
+            store=records(store, binding(name, service)),
             server_settings={service.url: _settings(service)},
             http_client_factory=lambda: httpx2.AsyncClient(trust_env=False),
         )
@@ -116,6 +136,20 @@ class ServiceAuth:
         """Return `authorized`, `expired` or `not_authorized` from storage alone."""
         try:
             return (await self._user.status()).state
+        except Exception as exc:
+            raise _convert(exc) from None
+
+    async def stored_tokens(self) -> Tokens | None:
+        """Return the stored tokens as they are, without a refresh."""
+        try:
+            return await self._user.get_tokens()
+        except Exception as exc:
+            raise _convert(exc) from None
+
+    async def logout(self) -> None:
+        """Delete the tokens of this service from storage. The authorization server is not asked to revoke them."""
+        try:
+            await self._user.delete_tokens(revoke=False)
         except Exception as exc:
             raise _convert(exc) from None
 

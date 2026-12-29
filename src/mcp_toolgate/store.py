@@ -1,9 +1,8 @@
 """Secret storage: owner-only files, or the desktop's keychain. There is no fallback between them."""
 
-import ctypes
+import asyncio
 import errno
 import fcntl
-import functools
 import hashlib
 import hmac
 import json
@@ -16,6 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Any, Protocol, TypeVar
@@ -25,6 +25,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mcp.client.oauth import StoreKey
 
+from mcp_toolgate import permissions
 from mcp_toolgate.config import ID_PATTERN
 from mcp_toolgate.errors import ToolgateError
 
@@ -36,11 +37,6 @@ _KEYCHAIN_SECONDS = 8  # The SDK gives a store operation 10 seconds.
 _KEYCHAIN_SERVICE = "mcp-toolgate"
 _KEYCHAIN_ID_FILE = "keychain-id"
 _SSH_VARIABLES = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
-# From <sys/acl.h> on macOS
-_ACL_TYPE_EXTENDED = 0x100
-_ACL_FIRST_ENTRY, _ACL_NEXT_ENTRY = 0, -1
-_ACL_ALLOW, _ACL_DENY = 1, 2
-_UUID_BYTES = 16
 
 _T = TypeVar("_T")
 
@@ -69,57 +65,11 @@ def _storage_errors() -> Generator[None]:
         raise ToolgateError("unsafe_storage" if unsafe else "storage_failed") from None
 
 
-@functools.cache
-def _acl_functions() -> ctypes.CDLL:
-    libc = ctypes.CDLL(None, use_errno=True)
-    pointer, integer = ctypes.c_void_p, ctypes.c_int
-    libc.acl_get_fd_np.restype = libc.acl_get_qualifier.restype = pointer
-    libc.acl_get_fd_np.argtypes = [integer, integer]
-    libc.acl_get_entry.argtypes = [pointer, integer, pointer]
-    libc.acl_get_tag_type.argtypes = [pointer, pointer]
-    libc.acl_get_qualifier.argtypes = [pointer]
-    libc.acl_free.argtypes = [pointer]
-    libc.mbr_uid_to_uuid.argtypes = [ctypes.c_uint32, pointer]
-    return libc
-
-
-def _acl_grants_others(fd: int) -> bool:
-    """Whether a macOS ACL allows anything to anyone but this user, now or by inheritance. The mode doesn't show it."""
-    libc = _acl_functions()
-    ctypes.set_errno(0)
-    acl = libc.acl_get_fd_np(fd, _ACL_TYPE_EXTENDED)
-    if not acl:
-        return ctypes.get_errno() != errno.ENOENT  # ENOENT means that there is no ACL.
-    try:
-        own = ctypes.create_string_buffer(_UUID_BYTES)
-        if libc.mbr_uid_to_uuid(os.geteuid(), own) != 0:
-            return True
-        entry, tag, position = ctypes.c_void_p(), ctypes.c_int(), _ACL_FIRST_ENTRY
-        while True:
-            ctypes.set_errno(0)
-            if libc.acl_get_entry(acl, position, ctypes.byref(entry)) != 0:
-                return ctypes.get_errno() != errno.EINVAL  # EINVAL means that there are no more entries.
-            position = _ACL_NEXT_ENTRY
-            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
-                return True
-            if tag.value == _ACL_DENY:
-                continue
-            identity = libc.acl_get_qualifier(entry)
-            if not identity:
-                return True
-            is_own = ctypes.string_at(identity, _UUID_BYTES) == own.raw
-            libc.acl_free(identity)
-            if tag.value != _ACL_ALLOW or not is_own:
-                return True
-    finally:
-        libc.acl_free(acl)
-
-
 def _check(fd: int, kind: Callable[[int], bool], mode: int) -> None:
     info = os.fstat(fd)
     if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != mode:
         raise ToolgateError("unsafe_storage")
-    if sys.platform == "darwin" and _acl_grants_others(fd):
+    if permissions.grants_others(fd):
         raise ToolgateError("unsafe_storage")
 
 
@@ -176,7 +126,7 @@ def _read(directory: int, name: str) -> bytes | None:
     return data
 
 
-def _replace(directory: int, name: str, data: bytes) -> None:
+def replace_file(directory: int, name: str, data: bytes) -> None:
     """Write `data` so that a crash leaves either the old or the new file."""
     if len(data) > _MAX_RECORD_BYTES:  # `_read` would refuse it.
         raise ToolgateError("storage_failed")
@@ -195,24 +145,48 @@ def _replace(directory: int, name: str, data: bytes) -> None:
     os.fsync(directory)
 
 
+def hold_lock(fd: int, *, busy: str = "storage_busy") -> None:
+    """Lock a file or directory for this descriptor, across threads and processes, until it is closed.
+
+    `busy` is the code of the error if something else keeps the lock.
+    """
+    deadline = time.monotonic() + _LOCK_SECONDS
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise ToolgateError(busy) from None
+            time.sleep(0.01)
+
+
 @contextmanager
 def _locked_directory(path: str) -> Generator[int]:
     """Yield a directory in `state_dir` while this process and thread hold its lock."""
     with private_directory(path, depth=2, create=True) as directory:
         lock = open_private_file(directory, ".lock", os.O_RDWR | os.O_CREAT)
         try:
-            deadline = time.monotonic() + _LOCK_SECONDS
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() > deadline:
-                        raise ToolgateError("storage_busy") from None
-                    time.sleep(0.01)
+            hold_lock(lock)
             yield directory
         finally:
             os.close(lock)
+
+
+@contextmanager
+def login_lock(state_dir: str, binding: Sequence[Any]) -> Generator[None]:
+    """Hold the lock of one service configuration during a whole login or logout, or raise `login_busy`.
+
+    It has its own file, so that the gateway can still use the tokens, and other services and the log aren't blocked.
+    It ends with the process.
+    """
+    with _storage_errors(), private_directory(os.path.join(state_dir, "logins"), depth=2, create=True) as directory:
+        lock = open_private_file(directory, _record_name(json.dumps(binding)), os.O_RDWR | os.O_CREAT)
+    try:
+        with _storage_errors():
+            hold_lock(lock, busy="login_busy")
+        yield
+    finally:
+        os.close(lock)
 
 
 def load_key(path: str) -> bytes:
@@ -273,7 +247,7 @@ class FileStore:
                     os.unlink(_record_name(record), dir_fd=directory)
                     os.fsync(directory)
             else:
-                _replace(directory, _record_name(record), self._seal(record, _envelope(value, ttl).encode()))
+                replace_file(directory, _record_name(record), self._seal(record, _envelope(value, ttl).encode()))
             return True
 
     def _load(self, directory: int, record: str) -> str | None:
@@ -383,7 +357,7 @@ class KeychainStore:
         identity = _read(directory, _KEYCHAIN_ID_FILE)
         if identity is None:
             identity = secrets.token_hex(16).encode()
-            _replace(directory, _KEYCHAIN_ID_FILE, identity)
+            replace_file(directory, _KEYCHAIN_ID_FILE, identity)
         if not re.fullmatch(rb"[0-9a-f]{32}", identity):
             raise ToolgateError("storage_tampered")
         return _record_name(f"{identity.decode()}/{os.fstat(directory).st_ino}/{record}")
@@ -431,6 +405,48 @@ class OAuthRecords:
 
     def _record(self, key: StoreKey) -> str:
         return f"oauth/{hashlib.sha256(json.dumps([self._binding, str(key)]).encode()).hexdigest()}"
+
+
+class _DaemonExecutor(ThreadPoolExecutor):
+    """Gives each task its own daemon thread, so that neither the event loop nor the process waits for one that hangs.
+
+    `ThreadPoolExecutor` itself is joined when Python exits. asyncio accepts only a subclass of it.
+    """
+
+    def submit(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> Future[_T]:
+        future: Future[_T] = Future()
+
+        def run() -> None:
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = fn(*args, **kwargs)
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+
+        threading.Thread(target=run, daemon=True).start()
+        return future
+
+
+def use_daemon_threads() -> None:
+    """Let `read_only` and name lookups of this event loop end with their deadline. Only for commands that only read."""
+    asyncio.get_running_loop().set_default_executor(_DaemonExecutor())
+
+
+async def read_only(read: Callable[..., _T], *args: Any) -> _T:
+    """Run a blocking read. It can be abandoned after `use_daemon_threads`, so never pass something that writes."""
+    return await asyncio.get_running_loop().run_in_executor(None, read, *args)
+
+
+class ReadOnlyRecords(OAuthRecords):
+    """For commands that show the login. A read that hangs is abandoned at the deadline, and nothing can be written."""
+
+    async def get(self, key: StoreKey) -> str | None:
+        return await read_only(self._store.get, self._record(key))
+
+    async def compare_and_set(self, key: StoreKey, expected: str | None, value: str | None, ttl: int | None) -> bool:
+        raise ToolgateError("storage_failed")
 
 
 class Clients:
@@ -484,17 +500,30 @@ class Clients:
 
 
 class Catalogs:
-    """The tool names that a service offered at the last `keychain` login. `tools` reads them without the keychain."""
+    """The tool names that a service offered at the last `keychain` login. `tools` reads them without the keychain.
+
+    A login first replaces the old names with a marker of its own, and can then only replace that marker. So a failed
+    login leaves no names. Hold `login_lock` from before `begin` until after `publish`: the names have to belong to the
+    tokens that were stored last, and the marker alone can't ensure that if two logins overlap.
+    """
 
     def __init__(self, store: FileStore) -> None:
         self._store = store
 
-    def save(self, binding: Sequence[Any], names: Sequence[str] | None) -> None:
-        """Replace the snapshot of this service configuration, or remove it if `names` is `None`."""
-        record = self._record(binding)
-        value = None if names is None else json.dumps({"captured_at": int(time.time()), "names": list(names)})
-        while not self._store.compare_and_set(record, self._store.get(record), value):
-            pass
+    def begin(self, binding: Sequence[Any]) -> str:
+        """Withdraw the names of this service configuration, and return the marker to pass to `publish`."""
+        marker = json.dumps({"pending": secrets.token_hex(16)})
+        self._change(binding, marker)
+        return marker
+
+    def publish(self, binding: Sequence[Any], marker: str, names: Sequence[str]) -> bool:
+        """Store the names, unless another login or a logout replaced the marker."""
+        value = json.dumps({"captured_at": int(time.time()), "names": list(names)})
+        return self._store.compare_and_set(self._record(binding), marker, value)
+
+    def remove(self, binding: Sequence[Any]) -> None:
+        if self._store.get(self._record(binding)) is not None:  # Otherwise create no directory.
+            self._change(binding, None)
 
     def load(self, binding: Sequence[Any]) -> tuple[int, list[str]]:
         """Return when the names were captured, and the names."""
@@ -503,12 +532,19 @@ class Catalogs:
             raise ToolgateError("catalog_missing")
         try:
             body = json.loads(data)
+            if "pending" in body:
+                raise ToolgateError("catalog_missing")
             captured_at, names = body["captured_at"], body["names"]
             if type(captured_at) is int and isinstance(names, list) and all(isinstance(name, str) for name in names):
                 return captured_at, names
         except (ValueError, TypeError, KeyError):
             pass
         raise ToolgateError("storage_tampered")
+
+    def _change(self, binding: Sequence[Any], value: str | None) -> None:
+        record = self._record(binding)
+        while not self._store.compare_and_set(record, self._store.get(record), value):
+            pass
 
     def _record(self, binding: Sequence[Any]) -> str:
         return f"catalog/{json.dumps(binding)}"

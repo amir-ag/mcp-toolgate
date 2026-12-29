@@ -1,18 +1,21 @@
+import asyncio
 import ctypes
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import anyio
 import pytest
 from mcp.client.oauth import StoreKey
 
-from conftest import child_environment
-from mcp_toolgate import audit, store
+from conftest import child_environment, write_config
+from mcp_toolgate import audit, config, permissions, store
 from mcp_toolgate.errors import ToolgateError
 from mcp_toolgate.store import Catalogs, Clients, FileStore, KeychainStore, OAuthRecords
 
@@ -129,7 +132,8 @@ for _ in range(20):
 
 
 def test_state_directory_itself_must_be_private(files, state):
-    state.mkdir(mode=0o755)
+    state.mkdir()
+    state.chmod(0o755)  # Whatever the umask is.
     fails("unsafe_storage", files.compare_and_set, "a", None, "one")
     assert not list(state.iterdir())
     state.chmod(0o700)
@@ -229,10 +233,21 @@ def test_acl_on_the_audit_log_is_refused(state):
     fails("unsafe_storage", audit.read, str(state), 1)
 
 
+@macos
+def test_acl_on_the_configuration_is_refused(tmp_path, state):
+    path = write_config(tmp_path, "https://mcp.example.com/mcp", state)
+    set_acl(path, f"{EVERYONE}:deny:writeextattr", f"{own_identity()}:allow:write")
+    assert config.load(path).services
+    mode = path.stat().st_mode
+    set_acl(path, f"{EVERYONE}:allow:write")
+    assert path.stat().st_mode == mode
+    fails("config_permissions", config.load, path)
+
+
 def test_every_open_checks_the_acl_on_macos(files, monkeypatch):
     files.compare_and_set("a", None, "one")
-    monkeypatch.setattr(store.sys, "platform", "darwin")
-    monkeypatch.setattr(store, "_acl_grants_others", lambda fd: True)
+    monkeypatch.setattr(permissions, "_HAS_ACLS", True)
+    monkeypatch.setattr(permissions, "_acl_grants_others", lambda fd: True)
     fails("unsafe_storage", files.get, "a")
 
 
@@ -275,6 +290,44 @@ async def test_oauth_records_are_bound_to_the_configuration(files):
     assert await records.get(key) == "one"
     assert await OAuthRecords(files, ["notes", "https://b.example/mcp"]).get(key) is None
     assert await OAuthRecords(files, ["other", "https://a.example/mcp"]).get(key) is None
+
+
+async def test_only_reads_are_left_behind_after_a_cancellation(files):
+    """`status` doesn't wait for a slow read. Everything else always waits for a change that has started."""
+    release = threading.Event()
+    done = []
+
+    class Slow:
+        def get(self, record):
+            release.wait(10)
+            done.append("read")
+
+        def compare_and_set(self, *args):
+            time.sleep(0.3)
+            done.append("changed")
+            return files.compare_and_set(*args)
+
+    key = StoreKey(kind="pending_authorization", id="1")
+    records = OAuthRecords(Slow(), ["notes"])
+    store.use_daemon_threads()
+    with anyio.move_on_after(0.05) as scope:
+        await store.ReadOnlyRecords(Slow(), ["notes"]).get(key)
+    assert scope.cancelled_caught and not done
+    release.set()
+    with anyio.move_on_after(0.05):
+        await records.compare_and_set(key, None, "one", None)
+    assert "changed" in done and await OAuthRecords(files, ["notes"]).get(key) == "one"
+
+
+async def test_abandoned_threads_do_not_keep_the_process(files, monkeypatch):
+    """Python waits at its exit for every thread that is not a daemon. This includes the lookup of a host name."""
+    store.use_daemon_threads()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: threading.current_thread().daemon)
+    assert await asyncio.get_running_loop().getaddrinfo("mcp.example.com", 443) is True
+    assert await store.read_only(lambda: threading.current_thread().daemon) is True
+    with pytest.raises(ToolgateError) as error:
+        await store.read_only(Clients(files).bearer, "one", "notes")
+    assert error.value.code == "client_unknown"
 
 
 def test_clients(files):
@@ -478,15 +531,36 @@ def test_catalog_is_bound_and_replaced(files, monkeypatch):
     binding = ["notes", "https://a.example/mcp"]
     fails("catalog_missing", catalogs.load, binding)
     monkeypatch.setattr(store.time, "time", lambda: 1000.5)
-    catalogs.save(binding, ["read_note", "delete_note"])
+    assert catalogs.publish(binding, catalogs.begin(binding), ["read_note", "delete_note"])
     assert catalogs.load(binding) == (1000, ["read_note", "delete_note"])
     fails("catalog_missing", catalogs.load, ["notes", "https://b.example/mcp"])
-    catalogs.save(binding, [])
+    marker = catalogs.begin(binding)
+    fails("catalog_missing", catalogs.load, binding)  # The old names are gone before the new ones exist.
+    assert catalogs.publish(binding, marker, [])
     assert catalogs.load(binding) == (1000, [])
-    catalogs.save(binding, None)
+    catalogs.remove(binding)
     fails("catalog_missing", catalogs.load, binding)
     files.compare_and_set(f"catalog/{json.dumps(binding)}", None, '{"captured_at": "now", "names": []}')
     fails("storage_tampered", catalogs.load, binding)
+
+
+def test_only_the_latest_login_publishes_names(files):
+    catalogs = Catalogs(files)
+    binding = ["notes", "https://a.example/mcp"]
+    first, second = catalogs.begin(binding), catalogs.begin(binding)
+    assert not catalogs.publish(binding, first, ["stale"])
+    fails("catalog_missing", catalogs.load, binding)
+    assert catalogs.publish(binding, second, ["current"]) and not catalogs.publish(binding, first, ["stale"])
+    assert catalogs.load(binding)[1] == ["current"]
+    late = catalogs.begin(binding)
+    catalogs.remove(binding)  # A logout.
+    assert not catalogs.publish(binding, late, ["stale"])
+    fails("catalog_missing", catalogs.load, binding)
+
+
+def test_removing_a_catalog_creates_nothing(files, state):
+    Catalogs(files).remove(["notes"])
+    assert not state.exists()
 
 
 def test_no_terminal_means_no_foreground():

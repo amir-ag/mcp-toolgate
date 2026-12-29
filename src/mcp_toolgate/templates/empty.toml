@@ -1,0 +1,14 @@
+# Written by mcp-toolgate init. examples/config.toml in the repository shows every setting.
+
+[gateway]
+port = 8765
+state_dir = "~/.local/state/mcp-toolgate"
+
+[storage]
+backend = "file"
+
+[services.main]
+url = "SERVICE_URL"
+allow = []  # Exact names. Everything else is blocked. "mcp-toolgate tools" lists the names after the login.
+never = []  # Exact names that stay blocked, also if they are in allow.
+never_prefixes = ["send_", "reply", "forward", "delete_"]  # Beginnings of names that stay blocked, in any case.

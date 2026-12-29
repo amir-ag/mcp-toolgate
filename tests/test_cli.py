@@ -21,14 +21,16 @@ from mcp.client import Client
 from mcp.client.oauth import BearerAuth
 
 from conftest import FORBIDDEN_PORT, child_environment, serve_process, write_config
-from mcp_toolgate import auth, cli, config, proxy, store
-from mcp_toolgate.errors import ToolgateError
+from mcp_toolgate import auth, cli, config, proxy, service, store
+from mcp_toolgate.errors import MESSAGES, ToolgateError
 from mcp_toolgate.store import Clients, FileStore
-from synthetic import Browser
+from synthetic import Browser, listener_that
+from test_service import Manager
 from test_store import FakeKeyring
 
 ROOT = Path(__file__).parents[1]
 URL = "https://mcp.example.com/mcp"
+LAUNCHER = "/opt/tool gate/bin/mcp-toolgate"
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +42,7 @@ def isolated(monkeypatch):
 
     monkeypatch.setattr(webbrowser, "open", forbidden)
     monkeypatch.setattr(store, "_load_keyring", forbidden)
+    monkeypatch.setattr(service, "launcher", lambda: LAUNCHER)  # The package may not be installed.
     with warnings.catch_warnings():
         yield
     logging.disable(logging.NOTSET)
@@ -65,8 +68,8 @@ def path(tmp_path, state, no_gateway) -> Path:
 
 @pytest.fixture
 def no_gateway(monkeypatch):
-    """Answer the port check of `status` and `doctor` without a connection."""
-    monkeypatch.setattr(cli, "_is_listening", lambda settings: False)
+    """Answer the gateway check of `status` and `doctor` without a connection."""
+    monkeypatch.setattr(cli, "_gateway_ready", lambda settings: False)
 
 
 @pytest.fixture
@@ -106,7 +109,7 @@ def test_setup_commands(run, path, state):
     code, reply = run("client", "add", "cursor", "--service", "notes", "--config", path)
     key = Clients(FileStore(str(state / "clients"))).bearer("cursor", "notes").partition(".")[2]
     assert code == 0 and key not in json.dumps(reply)
-    assert reply["result"] == {"client": "cursor", "services": ["notes"], "key_ref": "clients/cursor"}
+    assert reply["result"].items() >= {"client": "cursor", "services": ["notes"], "key_ref": "clients/cursor"}.items()
     code, reply = run("client", "add", "cursor", "--service", "notes", "--config", path)
     assert code == 1 and reply["error"]["code"] == "client_exists"
     assert run("client", "add", "cursor", "--service", "notes", "--replace", "--config", path)[0] == 0
@@ -115,8 +118,12 @@ def test_setup_commands(run, path, state):
     assert code == 0 and reply["result"] == {
         "gateway_listening": False,
         "services": {"notes": "not_authorized"},
+        "health": {"notes": {
+            "reachable": None, "authenticated": None, "expired": None, "missing_allowed_tools": None,
+            "reason": "login_required",
+        }},
         "clients": {"cursor": ["notes"]},
-    }
+    }  # fmt: skip
     code, reply = run("doctor", "--config", path)
     assert code == 0 and reply["result"]["checks"]["logins"]["status"] == "warn"
     assert run("audit", "--config", path)[1]["result"] == {"events": []}
@@ -128,7 +135,8 @@ def test_setup_commands(run, path, state):
 
 
 def test_client_add_checks_the_state_directory(run, path, state):
-    state.mkdir(mode=0o755)
+    state.mkdir()
+    state.chmod(0o755)  # Whatever the umask is.
     code, reply = run("client", "add", "cursor", "--service", "notes", "--config", path)
     assert code == 1 and reply["error"]["code"] == "unsafe_storage" and not list(state.iterdir())
 
@@ -208,7 +216,7 @@ def test_unexpected_error_is_not_quoted(run, path, monkeypatch):
         raise RuntimeError("secret-marker")
 
     monkeypatch.setattr(cli, "_token_states", crash)
-    code, reply = run("status", "--config", path)
+    code, reply = run("doctor", "--config", path)
     assert code == 1 and reply["error"]["code"] == "internal_error" and "marker" not in json.dumps(reply)
 
 
@@ -350,7 +358,8 @@ async def test_whole_setup(upstream, tmp_path, state, monkeypatch, capsys, local
         code, reply = await run("audit")
 
     operations = [(event["operation"], event["outcome"]) for event in reply["result"]["events"]]
-    assert operations[:3] == [("login", "ok"), ("list", "ok"), ("call", "ok")]
+    # `doctor` identified the gateway by its refusal of a request without a key.
+    assert operations[:4] == [("authenticate", "client_rejected"), ("login", "ok"), ("list", "ok"), ("call", "ok")]
     assert ("call", "blocked_never") in operations and upstream.calls == {"read_note": 1}
     assert len(browser.opened) == 1
     assert bool(keyring.values) == (backend == "keychain")
@@ -386,6 +395,142 @@ def test_status_without_a_gateway(run, tmp_path, state, closed_port):
     assert run("status", "--config", path)[1]["result"]["gateway_listening"] is False
 
 
+@pytest.mark.loopback
+async def test_unrelated_listener_is_not_the_gateway(tmp_path, state, capsys):
+    async with listener_that(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") as (port, _):
+        path = write_config(tmp_path, URL, state, port=port)
+        for command in ("status", "doctor"):
+            assert await asyncio.to_thread(cli.main, [command, "--config", str(path), "--json"]) == 0
+        status, doctor = map(json.loads, capsys.readouterr().out.splitlines())
+    assert status["result"]["gateway_listening"] is False
+    assert doctor["result"]["checks"]["gateway"]["status"] == "warn"
+
+
+# Client setup
+
+
+def setup(run, path, client, *services) -> dict:
+    options = [option for name in services for option in ("--service", name)]
+    code, reply = run("client", "add", client, *options, "--config", path)
+    assert code == 0
+    return reply["result"]
+
+
+@pytest.fixture
+def two_services(tmp_path, state, no_gateway) -> Path:
+    directory = tmp_path / "with $pace 'quote'"
+    directory.mkdir()
+    extra = f'[services.mail]\nurl = "{URL}"\nallow = ["send_it", "read_mail"]\nnever_prefixes = ["send_"]'
+    return write_config(directory, URL, state, extra=extra)
+
+
+CLIENTS = ["claude", "claude-code", "codex", "cursor", "windsurf", "antigravity", "my-own-client"]
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_client_setup_starts_the_bridge(run, two_services, client):
+    result = setup(run, two_services, client, "notes", "mail")
+    found = result["setup"]
+    if client in ("claude", "claude-code", "codex"):
+        starts = {}
+        for command in found["commands"]:
+            words = shlex.split(command)
+            split = words.index("--")
+            options = [] if client == "codex" else ["--transport", "stdio"]
+            program, name = "codex" if client == "codex" else "claude", words[split - 1]
+            assert words[:split] == [program, "mcp", "add", *options, name]
+            starts[name] = words[split + 1 :]
+    elif client == "my-own-client":
+        starts = found["stdio"]
+    else:
+        starts = {name: [entry["command"], *entry["args"]] for name, entry in found["config"]["mcpServers"].items()}
+    assert set(starts) == {"notes", "mail"}
+    for name, (command, *arguments) in starts.items():
+        parsed = cli.parser().parse_args(arguments)
+        assert command == LAUNCHER and (parsed.name, parsed.service, parsed.client) == ("stdio", name, client)
+        assert parsed.config == two_services and parsed.config.is_absolute()
+
+
+def test_client_setup_can_be_verified(run, two_services):
+    result = setup(run, two_services, "codex", "notes", "mail")
+    status, *own = result["verify"]["commands"]
+    command, *arguments = shlex.split(status)
+    assert command == LAUNCHER and own == ["codex mcp get mail", "codex mcp get notes"]
+    code, reply = run(*(argument for argument in arguments if argument != "--json"))
+    assert code == 0 and reply["result"]["clients"] == {"codex": ["mail", "notes"]}
+    assert {"gateway_listening", "health"} <= set(reply["result"])
+    assert result["verify"]["visible_tools"]["mail"] == ["read_mail"]  # Not the blocked one.
+
+
+def test_client_setup_shows_no_key(run, two_services, state):
+    replies = [setup(run, two_services, client, "notes") for client in CLIENTS]
+    clients = Clients(FileStore(str(state / "clients")))
+    keys = {clients.bearer(client, "notes").partition(".")[2] for client in CLIENTS}
+    assert len(keys) == len(CLIENTS) and not any(key in json.dumps(replies) for key in keys)
+    assert all(reply["key_ref"] == f"clients/{client}" for reply, client in zip(replies, CLIENTS, strict=True))
+
+
+def test_relative_configuration_path_becomes_absolute(run, two_services, monkeypatch):
+    monkeypatch.chdir(two_services.parent)
+    [start] = setup(run, "config.toml", "mine", "notes")["setup"]["stdio"].values()
+    assert Path(start[-1]).samefile(two_services) and os.path.isabs(start[-1])
+
+
+def test_generated_commands_use_the_file_that_was_checked(run, two_files, no_gateway):
+    """The registration, the bridge and the check have to use one file and one state directory."""
+    given, checked = two_files
+    assert os.path.abspath(given) != str(checked) and Path(given).samefile(checked)
+    for client in ("claude", "cursor", "mine"):
+        result = setup(run, given, client, "notes")
+        assert str(checked) in json.dumps(result["setup"])
+        [status, *_] = result["verify"]["commands"]
+        args = cli.parser().parse_args(shlex.split(status)[1:])
+        assert args.config == checked
+        assert client in run("status", "--config", args.config)[1]["result"]["clients"]
+        bridge = config.load(args.config)
+        assert cli._client_store(bridge).bearer(client, "notes")  # What `stdio` reads first.
+    assert (checked.parent.parent / "state-a/clients").exists() and not (checked.parent.parent / "state-b").exists()
+
+
+def test_symlinked_configuration_is_resolved_once(run, path, tmp_path):
+    link = tmp_path / "link.toml"
+    link.symlink_to(path)
+    [start] = setup(run, link, "mine", "notes")["setup"]["stdio"].values()
+    assert start[-1] == str(path.resolve())
+    link.unlink()
+    link.symlink_to(tmp_path / "missing")
+    assert run("validate", "--config", link)[1]["error"]["code"] == "config_missing"
+
+
+def test_init_reports_the_file_that_it_wrote(run, tmp_path):
+    base = tmp_path.resolve()
+    (base / "target/sub").mkdir(parents=True)
+    (base / "link").symlink_to(base / "target/sub")
+    code, reply = run("init", "--url", URL, "--config", f"{base}/link/../new.toml")
+    assert code == 0 and reply["result"]["config"] == str(base / "target/new.toml")
+    assert (base / "target/new.toml").exists() and not (base / "new.toml").exists()
+
+
+@pytest.mark.parametrize(("backend", "expected"), [("file", "health must be ok"), ("keychain", "needs_foreground")])
+def test_verification_fits_the_storage(run, path, backend, expected):
+    edit(path, ('backend = "file"', f'backend = "{backend}"'))
+    text = setup(run, path, "claude", "notes")["verify"]["next"]
+    assert expected in text and ("must be ok" in text) == (backend == "file")
+    reason = run("status", "--config", path)[1]["result"]["health"]["notes"]["reason"]
+    assert (reason == "needs_foreground") == (backend == "keychain")
+    hint = run("doctor", "--config", path)[1]["result"]["checks"]["logins"]["hint"]
+    assert ("logout" in hint and "--keychain" in hint) == (backend == "keychain")
+
+
+def test_client_add_without_an_installed_command_stores_nothing(run, path, state, monkeypatch):
+    def missing():
+        raise ToolgateError("launcher_missing")
+
+    monkeypatch.setattr(service, "launcher", missing)
+    code, reply = run("client", "add", "cursor", "--service", "notes", "--config", path)
+    assert code == 1 and reply["error"]["code"] == "launcher_missing" and not state.exists()
+
+
 def test_plain_output_and_module_start(path):
     command = [sys.executable, "-m", "mcp_toolgate.cli"]
     done = subprocess.run(
@@ -402,11 +547,20 @@ def readme_blocks(language: str) -> list[str]:
     return re.findall(rf"^```{language}\n(.*?)^```$", (ROOT / "README.md").read_text(), re.MULTILINE | re.DOTALL)
 
 
+def commands(text: str) -> list[list[str]]:
+    """Return the arguments of every mcp-toolgate command in the shell blocks of a document."""
+    blocks = re.findall(r"^```sh\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+    lines = [line for block in blocks for line in block.replace("\\\n", " ").splitlines()]
+    start = ".venv/bin/mcp-toolgate "
+    return [shlex.split(line, comments=True)[1:] for line in lines if line.startswith(start)]
+
+
 def test_example_configuration_is_valid(tmp_path):
     settings = config.load(copy_example(tmp_path))
     assert settings.storage.backend == "file" and settings.gateway.port != FORBIDDEN_PORT
     service = settings.service("notes")
     assert service.allow == [] and service.never == ["delete_note"] and service.constraints == {}
+    assert service.never_prefixes == ["send_", "reply", "forward", "delete_"] and service.pre_login is None
 
 
 def test_client_setup_in_readme():
@@ -422,22 +576,39 @@ def test_client_setup_in_readme():
             if line.startswith("claude mcp add"):
                 command = shlex.split(line.partition(" -- ")[2])
                 starts[command[4]] = command
-    assert set(starts) == {"claude-code", "codex", "antigravity", "cursor", "windsurf"}
+    assert set(starts) == {"claude", "codex", "antigravity", "cursor", "windsurf"}
     for command, *arguments in starts.values():
         assert command.startswith("/") and command.endswith("/.venv/bin/mcp-toolgate")
         parsed = cli.parser().parse_args(arguments)
         assert parsed.name == "stdio" and parsed.service == "notes" and parsed.config.is_absolute()
 
 
+def test_clients_in_readme_are_registered_under_the_same_name(run, path):
+    """Do what the README says, and start the bridge with the name from its example."""
+    text = (ROOT / "README.md").read_text()
+    [claude] = [line for block in readme_blocks("sh") for line in block.replace("\\\n", "").splitlines()
+                if line.startswith("claude mcp add")]  # fmt: skip
+    registered = [arguments for arguments in commands(text) if arguments[:2] == ["client", "add"]]
+    assert {arguments[2] for arguments in registered} == {"cursor", "claude"}
+    known = cli._client_store(config.load(path))
+    for arguments in registered:
+        code, reply = run(*(argument for argument in arguments if argument != "--json"), "--config", path)
+        assert code == 0 and known.bearer(arguments[2], "notes")
+        if arguments[2] == "claude":
+            [command] = reply["result"]["setup"]["commands"]
+            example, generated = shlex.split(claude), shlex.split(command)
+            assert len(example) == len(generated)
+            different = {old for old, new in zip(example, generated, strict=True) if old != new}
+            assert different == {word for word in example if word.startswith("/ABSOLUTE/")}
+    example = shlex.split(claude)
+    assert known.bearer(example[example.index("--client") + 1], "notes")
+
+
 def test_commands_in_readme_exist():
-    found = []
-    for block in readme_blocks("sh"):
-        for line in block.replace("\\\n", " ").splitlines():
-            if line.startswith(".venv/bin/mcp-toolgate "):
-                found.append(cli.parser().parse_args(shlex.split(line, comments=True)[1:]))
+    found = [cli.parser().parse_args(arguments) for arguments in commands((ROOT / "README.md").read_text())]
     names = [args.name for args in found]
-    assert names[:7] == ["validate", "client add", "serve", "doctor", "login", "tools", "test-policy"]
-    assert set(names) >= {"status", "audit"}
+    assert names[:8] == ["init", "validate", "client add", "serve", "doctor", "login", "tools", "test-policy"]
+    assert set(names) >= {"status", "audit", "logout", "service install", "service status", "service uninstall"}
     # The attended alternative names its opt-in in every command that a person has to run.
     assert {args.name for args in found if getattr(args, "keychain", False)} == {"serve", "login"}
 
@@ -447,8 +618,117 @@ def test_readme_names_no_settings_file_that_can_move():
     assert ".codeium" not in text and "mcp_config.json" not in text and "--desktop" not in text
 
 
-def test_readme_repeats_the_local_agent_instructions():
-    local = ROOT / "AGENTS.md"
-    if not local.exists():
-        pytest.skip("AGENTS.md is a local file")
-    assert local.read_text().partition("\n")[2].strip() in (ROOT / "README.md").read_text()
+DOCUMENTS = ["README.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "docs/agent-setup.md"]
+
+
+@pytest.mark.parametrize("document", DOCUMENTS)
+def test_links_in_documents_lead_somewhere(document):
+    text = (ROOT / document).read_text()
+    for target in re.findall(r"\]\(([^)]+)\)", text):
+        if target.startswith("#"):
+            headings = re.findall(r"^#+ (.*)$", text, re.MULTILINE)
+            assert target[1:] in {heading.lower().replace(" ", "-") for heading in headings}
+        elif not target.startswith("https://"):
+            assert (ROOT / document).parent.joinpath(target).exists(), target
+
+
+def test_readme_leads_agents_to_the_guide():
+    link = "[Point your AI agent to this repo and ask it to set up mcp-toolgate](docs/agent-setup.md)"
+    assert link in (ROOT / "README.md").read_text().partition("## Set up")[0]
+
+
+GUIDE = ROOT / "docs/agent-setup.md"
+
+
+BACKGROUND, TERMINAL = "if the person agreed to the background service", "if the gateway runs in a terminal"
+
+
+def guide_for(choice: str) -> list[tuple[str, str]]:
+    """Return the parts that an agent follows after this choice of the person, each with its heading."""
+    parts = [part.partition("\n") for part in re.split(r"^##+ ", GUIDE.read_text(), flags=re.MULTILINE)[1:]]
+    other = TERMINAL if choice == BACKGROUND else BACKGROUND
+    return [(heading, text) for heading, _, text in parts if not heading.lower().endswith(other)]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("choice", [BACKGROUND, TERMINAL])
+def test_commands_of_the_agent_guide_work(run, tmp_path, monkeypatch, choice, platform):
+    """Do what the guide says, in the documented order, for both ways to run the gateway. Nobody logs in."""
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    manager = Manager(platform)
+    monkeypatch.setattr(service, "_PLATFORM", platform)
+    monkeypatch.setattr(service.process, "exit_code", manager)
+    monkeypatch.setattr(service.process, "output", manager.output)
+    monkeypatch.setattr(cli, "_gateway_ready", lambda settings, seconds=2: manager.ready(seconds))
+    ran, by_person = [], []
+    for heading, text in guide_for(choice):
+        for arguments in commands(text):
+            args = arguments if arguments == ["--version"] else cli.parser().parse_args(arguments)
+            if args is arguments or args.name in ("logout", "tools"):
+                continue
+            if args.name in ("login", "serve"):
+                assert "Stop and ask the person" in text, heading
+                by_person.append(args.name)
+                manager.other_gateway |= args.name == "serve"  # It has the port from now on.
+                continue
+            assert args.json, arguments
+            code, reply = run(*arguments[:-1])
+            if args.name == "init" and args.template:
+                assert reply["error"]["code"] == "config_exists"  # The guide shows it as an alternative.
+            else:
+                assert code == 0, reply
+            if args.name == "status":
+                assert reply["result"]["gateway_listening"] is True
+            ran.append(args.name + (" --dry-run" if getattr(args, "dry_run", False) else ""))
+    assert ran[:4] == ["init", "validate", "init", "service install --dry-run"]
+    assert {"doctor", "test-policy", "client add", "status"} <= set(ran)
+    if choice == BACKGROUND:  # The start, the restart and the end.
+        assert ran.count("service install") == 2 and ran[-1] == "service uninstall" and by_person == ["login"]
+        assert not manager.active and manager.calls
+    else:
+        assert by_person == ["serve", "login", "serve"]
+        assert not {"service install", "service uninstall"} & set(ran) and not manager.calls
+
+
+def test_agent_guide_never_installs_a_declined_service():
+    text = GUIDE.read_text()
+    assert text.lower().count(BACKGROUND) == text.lower().count(TERMINAL) == 3
+    for heading, part in guide_for(TERMINAL):
+        for line in part.splitlines():
+            allowed = "--dry-run" in line or line.startswith("Never run")
+            assert "service install" not in line or allowed, (heading, line)
+    recovery = text.partition("## Recovery")[2].partition("## Roll back")[0]
+    assert "service install" not in recovery and "the choice from step 3" in recovery
+
+
+def test_agent_guide_leaves_the_login_to_a_person():
+    for section in GUIDE.read_text().split("\n## ")[1:]:
+        for arguments in commands(section):
+            assert arguments[0] != "login" or ("Person" in section.splitlines()[0] and "Stop and ask" in section)
+            assert "--keychain" not in arguments and "--allow-drafts" not in arguments
+
+
+def test_codes_in_the_agent_guide_exist():
+    table = GUIDE.read_text().partition("## Recovery")[2].partition("## Roll back")[0]
+    codes = [code for row in re.findall(r"^\| (`.*?) \|", table, re.MULTILINE) for code in re.findall(r"`(\w+)`", row)]
+    assert len(codes) > 10 and set(codes) - {"token_expired", "health"} <= set(MESSAGES)
+
+
+def test_ci_runs_every_supported_version_and_publishes_nothing():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert "os: [ubuntu-latest, macos-latest]" in text and 'python: ["3.12", "3.13", "3.14"]' in text
+    steps = re.findall(r"run: (.*)", text)
+    assert steps == ["uv sync --locked", "uv run --locked pytest", "uv build --no-sources"]
+    assert "secrets." not in text and "write" not in text and "publish" not in text
+    for command in steps:
+        assert command in (ROOT / "CONTRIBUTING.md").read_text()
+
+
+def test_distribution_has_the_documents_but_no_local_instructions():
+    targets = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]
+    include = targets["sdist"]["include"]
+    assert {"/docs", "/src", "/tests", *(f"/{name}" for name in DOCUMENTS if "/" not in name)} <= set(include)
+    assert all((ROOT / entry.removeprefix("/")).exists() for entry in include)
+    assert "AGENTS.md" in targets["sdist"]["exclude"] and "AGENTS.md" in targets["wheel"]["exclude"]
+    for directory in ("src", "tests", "docs", "examples"):
+        assert not list((ROOT / directory).rglob("AGENTS.md"))

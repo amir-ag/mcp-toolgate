@@ -1,0 +1,23 @@
+# Written by mcp-toolgate init from the template notion-readonly.
+#
+# Assumptions: The names below are those that Notion's own MCP server is expected to use. They were not checked against
+# a live service. Compare them with "mcp-toolgate tools" after the login. A name that does not exist allows nothing.
+# Scopes: None are set, so the login asks for what the service suggests. Notion decides on its consent page which pages
+# the login can reach. That access can include writing, so it is this file that limits clients to reading.
+# Search can also return content of other sources that are connected to the workspace.
+
+[gateway]
+port = 8765
+state_dir = "~/.local/state/mcp-toolgate"
+
+[storage]
+backend = "file"
+
+[services.notion]
+url = "SERVICE_URL"
+allow = ["notion-search", "notion-fetch", "notion-get-comments", "notion-get-teams", "notion-get-users"]
+never = [
+    "notion-create-pages", "notion-update-page", "notion-move-pages", "notion-duplicate-page",
+    "notion-create-database", "notion-update-data-source", "notion-create-comment",
+]
+never_prefixes = ["send_", "reply", "forward", "delete_"]

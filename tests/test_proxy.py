@@ -1,6 +1,8 @@
 """The gateway over real HTTP, with the official SDK as client and as service."""
 
+import asyncio
 import json
+import time
 
 import httpx2
 import pytest
@@ -10,7 +12,8 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from conftest import gateway, write_config
-from synthetic import Browser
+from mcp_toolgate import proxy
+from synthetic import Browser, listener_that
 
 pytestmark = pytest.mark.loopback
 MODES = ["legacy", "2026-07-28", "auto"]
@@ -194,3 +197,81 @@ async def test_audit_has_only_safe_fields(gate, upstream):
     markers = {"marker", "http", "Bearer", gate.clients.bearer("agent", "notes").partition(".")[2]}
     assert not any(marker in raw for marker in markers | upstream.secrets)
     assert gate.audit_log.stat().st_mode & 0o777 == 0o600
+
+
+# Identifying the gateway
+
+
+async def test_gateway_is_identified_without_a_key(gate):
+    assert await proxy.is_gateway(gate.port)
+    assert events(gate)[-1].items() >= {"operation": "authenticate", "outcome": "client_rejected"}.items()
+
+
+def answer(status: str, body: str, *headers: str) -> bytes:
+    lines = [f"HTTP/1.1 {status}", *headers, f"Content-Length: {len(body)}", "Connection: close", "", body]
+    return "\r\n".join(lines).encode()
+
+
+REFUSAL = json.dumps({"error": {"data": {"toolgate": "client_rejected"}}})
+CHALLENGE = "WWW-Authenticate: Bearer"
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (answer("401 Unauthorized", REFUSAL, CHALLENGE), True),
+        (answer("200 OK", "ok"), False),
+        (answer("200 OK", REFUSAL, CHALLENGE), False),
+        (answer("401 Unauthorized", REFUSAL), False),
+        (answer("401 Unauthorized", REFUSAL, 'WWW-Authenticate: Bearer realm="x"'), False),
+        (answer("401 Unauthorized", "[1]", CHALLENGE), False),
+        (answer("401 Unauthorized", json.dumps({"error": {"data": {"toolgate": "other"}}}), CHALLENGE), False),
+        (answer("401 Unauthorized", REFUSAL + " " * 5000, CHALLENGE), False),
+        (b"not http\r\n\r\n", False),
+        (b"", False),
+    ],
+)
+async def test_other_listeners_are_not_the_gateway(reply, expected):
+    async with listener_that(reply) as (port, seen):
+        assert await proxy.is_gateway(port) is expected
+    assert len(seen) == 1 and seen[0].startswith(b"GET / HTTP/1.1") and b"authorization" not in seen[0].lower()
+
+
+async def test_redirect_to_a_gateway_is_not_followed(gate):
+    async with listener_that(answer("307 Moved", "", f"Location: http://127.0.0.1:{gate.port}/")) as (port, _):
+        assert not await proxy.is_gateway(port)
+
+
+async def test_silent_and_closed_ports_are_not_the_gateway(closed_port):
+    assert not await proxy.is_gateway(closed_port)
+    async with listener_that(None) as (port, _):
+        started = time.monotonic()
+        assert not await proxy.is_gateway(port, seconds=0.3)
+        assert time.monotonic() - started < 2
+
+
+async def test_repeated_headers_over_http(gate, upstream):
+    """An HTTP client would not send these, so write the requests by hand."""
+    before = sum(upstream.posts.values())
+    host = f"127.0.0.1:{gate.port}"
+    base = {
+        "Host": host, "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+        "Authorization": f"Bearer {gate.clients.bearer('agent', 'notes')}",
+    }  # fmt: skip
+    body = json.dumps(INITIALIZE)
+
+    async def status(*extra: tuple[str, str]) -> int:
+        headers = [*base.items(), *extra, ("Content-Length", str(len(body))), ("Connection", "close")]
+        lines = ["POST /services/notes/mcp HTTP/1.1", *(f"{name}: {value}" for name, value in headers), "", body]
+        reader, writer = await asyncio.open_connection("127.0.0.1", gate.port)
+        writer.write("\r\n".join(lines).encode())
+        reply = await asyncio.wait_for(reader.read(), 10)
+        writer.close()
+        return int(reply.split()[1])
+
+    assert await status() == 200
+    assert await status(("Host", host)) in (400, 421)  # The HTTP parser can be the first to refuse it.
+    assert await status(("Origin", f"http://{host}"), ("Origin", f"http://{host}")) == 403
+    assert await status(("Content-Type", "application/json")) == 415
+    assert await status(("Authorization", base["Authorization"])) == 401
+    assert sum(upstream.posts.values()) == before

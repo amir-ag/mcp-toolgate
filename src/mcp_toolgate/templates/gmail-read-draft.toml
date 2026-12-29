@@ -1,0 +1,24 @@
+# Written by mcp-toolgate init from the template gmail-read-draft.
+#
+# Assumptions: The names below are those that a Gmail MCP server is expected to use. They were not checked against a
+# live service. Compare them with "mcp-toolgate tools" after the login. A name that does not exist allows nothing.
+# Scopes: "gmail.readonly" is enough to read. Creating drafts needs "gmail.compose", which also permits sending. So it
+# is this file, and not the scope, that blocks sending.
+# Drafts are off. "init --allow-drafts" uses the two lines below that are marked for it, each in place of the line above
+# it. To allow drafts later, do the same by hand and log in again, because the scopes changed.
+
+[gateway]
+port = 8765
+state_dir = "~/.local/state/mcp-toolgate"
+
+[storage]
+backend = "file"
+
+[services.gmail]
+url = "SERVICE_URL"
+scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
+# With --allow-drafts: scopes = ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose"]
+allow = ["search_threads", "get_thread", "list_labels", "list_drafts"]
+# With --allow-drafts: allow = ["search_threads", "get_thread", "list_labels", "list_drafts", "create_draft"]
+never = ["send_message", "send_email", "send_draft", "reply_to_message", "forward_message", "delete_message"]
+never_prefixes = ["send_", "reply", "forward", "delete_"]

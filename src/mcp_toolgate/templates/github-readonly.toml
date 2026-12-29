@@ -1,0 +1,27 @@
+# Written by mcp-toolgate init from the template github-readonly.
+#
+# Assumptions: The names below are those that GitHub's own MCP server is expected to use. They were not checked against
+# a live service. Compare them with "mcp-toolgate tools" after the login. A name that does not exist allows nothing.
+# Scopes: None are set, so the login asks for what the service suggests. Reading private repositories usually needs the
+# scope "repo", which also permits writing. So it is this file, and not the scope, that limits clients to reading.
+
+[gateway]
+port = 8765
+state_dir = "~/.local/state/mcp-toolgate"
+
+[storage]
+backend = "file"
+
+[services.github]
+url = "SERVICE_URL"
+allow = [
+    "get_me", "get_file_contents", "search_repositories", "search_code", "search_issues", "search_pull_requests",
+    "list_issues", "issue_read", "list_pull_requests", "pull_request_read", "list_commits", "get_commit",
+    "list_branches", "list_tags", "list_releases", "get_latest_release",
+]
+never = [
+    "create_or_update_file", "push_files", "delete_file", "create_repository", "fork_repository", "create_branch",
+    "issue_write", "add_issue_comment", "create_pull_request", "update_pull_request", "merge_pull_request",
+    "pull_request_review_write",
+]
+never_prefixes = ["send_", "reply", "forward", "delete_"]

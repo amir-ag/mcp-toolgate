@@ -1,4 +1,5 @@
-# Copy to ~/.config/mcp-toolgate/config.toml, and run: chmod 600 ~/.config/mcp-toolgate/config.toml
+# Every setting. "mcp-toolgate init" writes a shorter file. To use this one instead, copy it to
+# ~/.config/mcp-toolgate/config.toml, and run: chmod 600 ~/.config/mcp-toolgate/config.toml
 
 [gateway]
 port = 8765
@@ -12,7 +13,9 @@ backend = "file"  # Or "keychain", which works only while a person keeps a termi
 url = "https://mcp.example.com/mcp"
 allow = []               # Exact names, such as ["read_note", "search_notes"]. Everything else is blocked.
 never = ["delete_note"]  # Wins over allow.
+never_prefixes = ["send_", "reply", "forward", "delete_"]  # Beginnings of names. They win over allow too.
 # scopes = ["notes.read"]
+# pre_login = "/ABSOLUTE/PATH/connect-vpn"  # Your own program. Only login runs it, with the service ID.
 
 # Only for a client that you registered with the authorization server yourself:
 # [services.notes.oauth]

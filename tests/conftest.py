@@ -6,11 +6,13 @@ import os
 import signal
 import socket
 import sys
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from mcp.client.oauth import AuthorizationServerMetadata, Tokens
 
 from mcp_toolgate import config, proxy
 from mcp_toolgate.audit import Audit
@@ -19,6 +21,7 @@ from mcp_toolgate.store import Clients, FileStore
 from synthetic import Browser, Upstream, running
 
 FORBIDDEN_PORT = 8080
+DEFAULT_PORT = 8765  # A real gateway of the person who runs the tests could listen there.
 
 
 def _guard(name, marked, violations):
@@ -28,7 +31,7 @@ def _guard(name, marked, violations):
         if self.family in (socket.AF_INET, socket.AF_INET6):
             if not marked:
                 violations.append("a test without the loopback marker used the network")
-            if address[0] != "127.0.0.1" or address[1] == FORBIDDEN_PORT:
+            if address[0] != "127.0.0.1" or address[1] in (FORBIDDEN_PORT, DEFAULT_PORT):
                 violations.append("a test used a forbidden address")
             assert not violations, violations[0]
         return original(self, address, *args)
@@ -71,6 +74,16 @@ def write_config(
     )
     path.chmod(0o600)
     return path
+
+
+@pytest.fixture
+def two_files(tmp_path) -> tuple[str, Path]:
+    """Two valid configurations with their own state. Return a path that `abspath` confuses, and the file it opens."""
+    base = tmp_path.resolve()
+    (base / "target/sub").mkdir(parents=True)
+    (base / "link").symlink_to(base / "target/sub")
+    write_config(base, "https://mcp.example.com/mcp", base / "state-b")
+    return f"{base}/link/../config.toml", write_config(base / "target", "https://mcp.example.com/mcp", base / "state-a")
 
 
 def _toml(value) -> str:
@@ -120,6 +133,17 @@ async def gate(upstream, tmp_path, state) -> AsyncGenerator[Gate]:
         gate.clients.add("agent", ["notes"])
         await gate.auth().login(Browser(upstream))
         yield gate
+
+
+async def save_tokens(access: ServiceAuth, token: str, expires_in: float | None = 3600) -> None:
+    """Store a login without a browser or a network."""
+    server = AuthorizationServerMetadata(issuer="https://auth.example.com", token_endpoint="https://auth.example.com/t")
+    now = time.time()
+    tokens = Tokens(
+        access_token=token, refresh_token=f"refresh-{token}", authorization_server=server,
+        issued_at=now - 7200, expires_at=None if expires_in is None else now + expires_in,
+    )  # fmt: skip
+    await (await access._user._manager()).save_authorization(token, tokens, None)
 
 
 def child_environment() -> dict[str, str]:

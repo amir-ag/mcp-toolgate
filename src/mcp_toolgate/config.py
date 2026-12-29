@@ -2,7 +2,6 @@
 
 import os
 import re
-import stat
 import tomllib
 from functools import cached_property
 from ipaddress import ip_address
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from mcp_toolgate import permissions
 from mcp_toolgate.errors import ToolgateError
 from mcp_toolgate.policy import Policy, compile_constraint
 
@@ -94,6 +94,8 @@ class Service(_Model):
     url: Endpoint
     allow: ToolNames
     never: ToolNames = []
+    never_prefixes: ToolNames = []
+    pre_login: PrivatePath | None = None
     scopes: Annotated[list[Scope], AfterValidator(_unique)] | None = None
     oauth: OAuthSettings = OAuthSettings()
     constraints: dict[ToolName, dict[str, Any]] = {}
@@ -112,7 +114,7 @@ class Service(_Model):
     @cached_property
     def policy(self) -> Policy:
         constraints = {tool: compile_constraint(schema) for tool, schema in self.constraints.items()}
-        return Policy(frozenset(self.allow), frozenset(self.never), constraints)
+        return Policy(frozenset(self.allow), frozenset(self.never), constraints, tuple(self.never_prefixes))
 
 
 class Config(_Model):
@@ -140,17 +142,31 @@ class Config(_Model):
             raise ToolgateError("unknown_service") from None
 
 
+def locate(path: Path) -> Path:
+    """Return the real path of the file, for this command and for those that it generates.
+
+    `os.path.abspath` would remove a `..` after a symlink together with the symlink, and so name another file.
+    """
+    try:
+        return path.expanduser().resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        raise ToolgateError("config_missing") from None
+
+
 def load(path: str | Path) -> Config:
     try:
         with open(Path(path).expanduser(), "rb", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as file:
-            info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_uid not in (0, os.geteuid()):
+            if not permissions.only_owner_can_write(file.fileno()):
                 raise ToolgateError("config_permissions")
             data = file.read(_MAX_CONFIG_BYTES + 1)
     except (OSError, ValueError, RuntimeError):
         raise ToolgateError("config_missing") from None
     if len(data) > _MAX_CONFIG_BYTES:
         raise ToolgateError("config_invalid", "It is too large.")
+    return parse(data)
+
+
+def parse(data: bytes) -> Config:
     try:
         return Config.model_validate(tomllib.loads(data.decode()))
     except tomllib.TOMLDecodeError as exc:
