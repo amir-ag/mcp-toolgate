@@ -24,6 +24,9 @@ dependencies = [
     "uvicorn>=0.34",
 ]
 
+[project.urls]
+Repository = "https://github.com/amir-ag/mcp-toolgate"
+
 [project.scripts]
 mcp-toolgate = "mcp_toolgate.cli:main"
 

@@ -1,7 +1,20 @@
 # Security
 
-This is an early prototype that has had no independent review. Report a vulnerability privately to the maintainers of
-the repository that you got it from, and don't include real tokens or keys.
+This is an early prototype that has had no independent review.
+
+## Report a vulnerability
+
+Report it in private. Don't put details in issues, pull requests or public comments.
+
+- **If you have private access to the repository:** contact @amir-ag directly, through the private channel that was used
+  to arrange your access.
+- **If you can't use that channel:** open an issue that mentions @amir-ag and asks only for a secure contact. Don't say
+  what the problem is or which part it affects. Send the details only after you have a secure contact.
+- **After the public release:** if GitHub shows "Report a vulnerability" for this repository, you can use
+  [the private report form](https://github.com/amir-ag/mcp-toolgate/security/advisories/new). It works only when it is
+  enabled. If it is not, ask for a secure contact as described above.
+
+Never include real tokens, keys or private data, not even in a private report. Use made-up values to show the problem.
 
 ## What it protects
 
