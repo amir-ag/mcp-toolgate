@@ -15,6 +15,23 @@ machine.
 
 This is an early prototype for macOS and Linux. It is not published to a package index, so install it from a checkout.
 
+## Use cases
+
+1. **Give clients read access to Gmail, Notion and GitHub.** Start with the [templates](#templates). Add
+   `--allow-drafts` to let Gmail clients create drafts. `never` blocks `send_message` and the listed delete tools, even
+   if the login has write scopes or a prompt injection asks for them.
+2. **Keep new tools blocked.** If a remote server adds a write or admin tool, it is not in your exact `allow` list.
+   Clients can't see or call it until you add its name and restart `serve`.
+3. **Log in once for each service.** Codex, Cursor, Windsurf, Antigravity, Claude Code and your local scripts can share
+   one login through the stdio bridge. When the token expires, they also share one refresh, so they don't race for it.
+   The gateway never passes the service's tokens to a client.
+4. **Restrict arguments.** Use a JSON Schema to limit `get_file_contents` to one repository and a path pattern such as
+   `^docs/` for the `docs` folder, or to cap a search at 20 results. The gateway checks the arguments locally before it
+   forwards a call.
+5. **Give a scheduled job its own key.** Configure GitHub with the `github-readonly` template. Then run
+   `client add nightly --service github` to create a key that works only for that service. The gateway records allowed
+   and denied calls in a rotating local audit log with mode `0600`. It leaves out arguments.
+
 ## Set up
 
 You need [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer.
@@ -336,4 +353,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md) for wha
 
 ## License
 
-[MIT](LICENSE)
+MCP Toolgate uses the [MIT + No Capture License (MITNC-1.1)](LICENSE). It is source-available, not OSI open source. The
+license excludes some organizations and uses, so read it before you use or share the code.
+
+Section 2(d) lets an independent licensee that is not an Excluded Party send the code to a third-party AI service for
+its own purposes that are not Excluded Uses. The service may only use it for inference in that session, short-lived
+prompt caching and legally required security and abuse logging, strictly for that licensee, not for training.

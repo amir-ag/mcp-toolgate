@@ -19,6 +19,8 @@
 
 ### Changed
 
+- The license is [MITNC-1.1](LICENSE). It is source-available, not OSI open source. Section 2(d) covers the use of
+  third-party AI services by independent licensees that are not Excluded Parties.
 - The audit log is rotated at 1 MiB, with three backups. Processes and threads share a lock.
 - `gateway_listening` in `status`, and `doctor`, now need the answer of this gateway instead of any open port. The check
   adds a `client_rejected` event to the audit log.
