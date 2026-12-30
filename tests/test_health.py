@@ -36,6 +36,10 @@ class Web:
         host = request.url.host.partition(".")[0]
         method = json.loads(request.content or b"{}").get("method", request.method)
         self.requests.append((host, method))
+        if host == "refused":
+            raise httpx2.ConnectError("Refused", request=request)
+        if host == "unanswered":
+            raise httpx2.ConnectTimeout("Timed out", request=request)
         if host == "hanging":
             await anyio.sleep(60)
         if host == "moved" and self.redirect_on in (None, method):
@@ -107,6 +111,17 @@ def test_redirect_is_an_answer_and_is_not_followed(status, web):
         "good": GOOD,
     }
     assert [host for host, _ in web.requests].count("moved") == 1
+
+
+@pytest.mark.parametrize("name", ["refused", "unanswered"])
+def test_failed_connection_is_unreachable(status, web, name):
+    """The transport reports both before the deadline, so neither is a timeout of `status`."""
+    result = status(name)
+    assert result["health"] == {
+        "notes": UNKNOWN | {"reachable": False, "expired": False, "reason": "upstream_unavailable"},
+        "good": GOOD,
+    }
+    assert name in {host for host, _ in web.requests}
 
 
 def test_hanging_service_times_out_alone(status, web):

@@ -230,7 +230,9 @@ async def test_one_failing_service_leaves_the_other_usable(tmp_path, state, caps
             assert bad.seen["authorize"] == good.seen["authorize"] == 1
 
 
-async def test_closed_port_is_unreachable(upstream, tmp_path, state, capsys, closed_port):
+async def test_closed_port_is_unreachable(tmp_path, state, capsys, closed_port, monkeypatch):
+    # The system may drop the attempt instead of refusing it. The connect timeout then has to end before the deadline.
+    monkeypatch.setattr(proxy, "_CONNECT_SECONDS", 1)
     path = write_config(tmp_path, f"http://127.0.0.1:{closed_port}/mcp", state)
     await save_tokens(Gate(config.load(path), 0).auth(), "token")
     health = (await command(capsys, "status", path=path))["health"]["notes"]
