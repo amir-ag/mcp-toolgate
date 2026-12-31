@@ -226,10 +226,11 @@ async def _probe(target: Service, access: auth.ServiceAuth, state: str, found: d
     found.update(missing_allowed_tools=sorted(usable - set(names)), reason="ok")
 
 
-def _health(settings: Config) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
-    """Return the login state of each service, and what it answers. `None` means unknown.
+def _health(settings: Config) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, list[str]]]:
+    """Return the login state of each service, what it answers, and the services of each client. `None` means unknown.
 
-    All services are asked at the same time. The deadline of each one also covers reading its login from storage.
+    What all services share is read first, with its own deadline. Without it, the command fails.
+    Then all services are asked at the same time. The deadline of each one also covers reading its login from storage.
     """
     states = dict.fromkeys(settings.services, "unknown")
     health: dict[str, dict[str, Any]] = {
@@ -268,29 +269,34 @@ def _health(settings: Config) -> tuple[dict[str, str], dict[str, dict[str, Any]]
         if deadline.cancelled_caught:
             found["reason"] = "timeout"
 
-    async def check_all() -> None:
+    async def check_all() -> dict[str, list[str]]:
         store.use_daemon_threads()  # The command has to end at the deadline, also if a read still hangs.
         run: Callable[..., Awaitable[None]]
         source: store.Catalogs | store.TokenStore
-        if settings.storage.backend == "keychain":
-            run, source = check_snapshot, _catalogs(settings)
-        else:
-            run, source = check, _token_store(settings)
+        with anyio.move_on_after(_HEALTH_SECONDS) as deadline:  # Each store also reads the key file.
+            if settings.storage.backend == "keychain":
+                run, source = check_snapshot, await store.read_only(_catalogs, settings)
+            else:
+                run, source = check, await store.read_only(_token_store, settings)
+            clients = await store.read_only(lambda: _client_store(settings).services())
+        if deadline.cancelled_caught:
+            raise ToolgateError("storage_failed", "Shared storage did not answer in time.")
         async with anyio.create_task_group() as group:
             for name, target in settings.services.items():
                 group.start_soon(run, name, target, source)
+        return clients
 
-    anyio.run(check_all)
-    return states, health
+    clients = anyio.run(check_all)
+    return states, health, clients
 
 
 def _status(settings: Config, args: argparse.Namespace) -> dict[str, Any]:
-    states, health = _health(settings)
+    states, health, clients = _health(settings)
     return {
         "gateway_listening": _gateway_ready(settings),
         "services": states,
         "health": health,
-        "clients": _client_store(settings).services(),
+        "clients": clients,
     }
 
 

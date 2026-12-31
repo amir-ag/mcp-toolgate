@@ -31,3 +31,60 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked pytest
       - run: uv build --no-sources
+      - name: Check the built wheel offline, outside the checkout
+        shell: bash
+        env:
+          UV_OFFLINE: "1"
+          UV_PYTHON_DOWNLOADS: never
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [[ ${#wheels[@]} -ne 1 || ! -f ${wheels[0]} || -L ${wheels[0]} || ${wheels[0]##*/} != mcp_toolgate-*.whl ]]; then
+            echo "Expected exactly one mcp_toolgate wheel in dist." >&2
+            exit 1
+          fi
+          smoke=$(mktemp -d "$RUNNER_TEMP/toolgate.XXXXXXXX")
+          trap 'rm -rf -- "$smoke"' EXIT
+          cp -- "${wheels[0]}" "$smoke/"
+
+          unset VIRTUAL_ENV PYTHONPATH PYTHONHOME
+          export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
+          # The project itself is editable in the lock, so install only its dependencies here.
+          UV_PROJECT_ENVIRONMENT="$smoke/venv" uv sync --offline --locked --no-dev --no-install-project
+          cd "$smoke"
+          uv pip install --offline --no-index --no-deps --python venv/bin/python "./${wheels[0]##*/}"
+          uv pip check --offline --python venv/bin/python
+
+          venv/bin/mcp-toolgate --help
+          venv/bin/python -I - <<'EOF'
+          import json, os, subprocess, sys, sysconfig
+          from importlib import resources
+          from pathlib import Path
+
+          import mcp_toolgate.cli
+
+          here, checkout = Path.cwd().resolve(), Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          prefix, purelib = Path(sys.prefix).resolve(), Path(sysconfig.get_path("purelib")).resolve()
+          assert not here.is_relative_to(checkout)
+          assert prefix == here / "venv" and purelib.is_relative_to(prefix)
+          for module in (mcp_toolgate, mcp_toolgate.cli):
+              assert Path(module.__file__).resolve().is_relative_to(purelib), module.__name__
+          assert not any(Path(entry).resolve().is_relative_to(checkout) for entry in sys.path)
+
+          templates = {t.name: t.read_text("utf-8") for t in (resources.files("mcp_toolgate") / "templates").iterdir()}
+          names = ("empty", "github-readonly", "gmail-read-draft", "notion-readonly")
+          assert set(templates) == {f"{name}.toml" for name in names}, sorted(templates)
+          assert all('url = "SERVICE_URL"' in text for text in templates.values())
+
+          def run(*argv):
+              command = ["venv/bin/mcp-toolgate", *argv, "--config", "smoke.toml", "--json"]
+              return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
+
+          assert run("init", "--url", "https://service.invalid/mcp")["ok"] is True
+          reply = run("validate")
+          assert reply["ok"] is True and reply["command"] == "validate"
+          assert reply["result"]["backend"] == "file"
+          assert list(reply["result"]["services"]) == ["main"]
+          assert reply["result"]["services"]["main"]["allow"] == []
+          EOF

@@ -1,5 +1,6 @@
 """The command line, the example configuration and the client setup in the README."""
 
+import ast
 import asyncio
 import io
 import json
@@ -9,6 +10,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 import tomllib
 import warnings
 import webbrowser
@@ -717,11 +719,56 @@ def test_codes_in_the_agent_guide_exist():
 def test_ci_runs_every_supported_version_and_publishes_nothing():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "os: [ubuntu-latest, macos-latest]" in text and 'python: ["3.12", "3.13", "3.14"]' in text
-    steps = re.findall(r"run: (.*)", text)
-    assert steps == ["uv sync --locked", "uv run --locked pytest", "uv build --no-sources"]
+    *documented, block = re.findall(r"run: (.*)", text)
+    assert documented == ["uv sync --locked", "uv run --locked pytest", "uv build --no-sources"] and block == "|"
     assert "secrets." not in text and "write" not in text and "publish" not in text
-    for command in steps:
+    for command in documented:
         assert command in (ROOT / "CONTRIBUTING.md").read_text()
+
+    # Compare whole steps, so that none can be added, skipped by a condition or allowed to fail.
+    checkout, setup, *plain, wheel = re.split(r"^      - ", text.partition("    steps:\n")[2], flags=re.MULTILINE)[1:]
+    assert checkout.startswith("uses: actions/checkout@") and setup.startswith("uses: astral-sh/setup-uv@")
+    assert plain == [f"run: {command}\n" for command in documented]
+    header, _, script = wheel.partition("        run: |\n")
+    name, *options = [line.strip() for line in header.splitlines()]
+    assert name.startswith("name: ")
+    assert options == ["shell: bash", "env:", 'UV_OFFLINE: "1"', "UV_PYTHON_DOWNLOADS: never"]
+
+    # The step installs the one built wheel offline and outside the checkout, and runs nothing else.
+    shell, _, check = script.partition(" - <<'EOF'\n")
+    lines = [line.strip() for line in shell.splitlines()]
+    assert [line for line in lines if line and not line.startswith("#")] == [
+        "set -euo pipefail",
+        "shopt -s nullglob",
+        "wheels=(dist/*.whl)",
+        "if [[ ${#wheels[@]} -ne 1 || ! -f ${wheels[0]} || -L ${wheels[0]} "
+        "|| ${wheels[0]##*/} != mcp_toolgate-*.whl ]]; then",
+        'echo "Expected exactly one mcp_toolgate wheel in dist." >&2',
+        "exit 1",
+        "fi",
+        'smoke=$(mktemp -d "$RUNNER_TEMP/toolgate.XXXXXXXX")',
+        "trap 'rm -rf -- \"$smoke\"' EXIT",
+        'cp -- "${wheels[0]}" "$smoke/"',
+        "unset VIRTUAL_ENV PYTHONPATH PYTHONHOME",
+        "export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1",
+        'UV_PROJECT_ENVIRONMENT="$smoke/venv" uv sync --offline --locked --no-dev --no-install-project',
+        'cd "$smoke"',
+        'uv pip install --offline --no-index --no-deps --python venv/bin/python "./${wheels[0]##*/}"',
+        "uv pip check --offline --python venv/bin/python",
+        "venv/bin/mcp-toolgate --help",
+        "venv/bin/python -I",
+    ]
+    # The inline check ends the file. It starts only the installed command, and rejects imports from the checkout.
+    assert check.count("EOF") == 1 and check.endswith("\n          EOF\n")
+    assert re.findall(r"subprocess\.\w+", check) == ["subprocess.run", "subprocess.PIPE"]
+    assert 'command = ["venv/bin/mcp-toolgate", *argv, ' in check and "subprocess.run(command, check=True, " in check
+    tree = ast.parse(textwrap.dedent(check.removesuffix("          EOF\n")))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == "run"]
+    calls.sort(key=lambda call: (call.lineno, call.col_offset))
+    assert [ast.literal_eval(call.args[0]) for call in calls] == ["init", "validate"]
+    assert "assert Path(module.__file__).resolve().is_relative_to(purelib)" in check
+    assert "assert not any(Path(entry).resolve().is_relative_to(checkout) for entry in sys.path)" in check
+    assert 'assert set(templates) == {f"{name}.toml" for name in names}' in check
 
 
 def test_distribution_has_the_documents_but_no_local_instructions():
